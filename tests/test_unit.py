@@ -1,12 +1,16 @@
+import base64
 import contextlib
 import io
 import json
 import os
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
-from deckrail import claude, cli, sidebar, terminals, tmux
+from deckrail import claude, cli, sidebar, terminals, tmux, wincurses, windows
 from deckrail.settings import Settings
 
 
@@ -39,6 +43,93 @@ class Version(unittest.TestCase):
             self.assertEqual(tmux.parse_version(text), want)
 
 
+class Programs(unittest.TestCase):
+    def test_a_program_replaces_the_shell_in_its_pane(self):
+        with mock.patch.object(tmux, "WINDOWS", False):
+            self.assertEqual(tmux.program("/my apps/claude", "--resume"), ["exec '/my apps/claude' --resume"])
+        with mock.patch.object(tmux, "WINDOWS", True):
+            self.assertEqual(tmux.program("C:\\my apps\\claude.exe", "--resume"),
+                             ["--", "C:\\my apps\\claude.exe", "--resume"])
+            shell = tmux.program("C:\\Program Files (x86)\\it's\\claude.exe", "--resume")
+            self.assertEqual(shell[:4], ["--", "powershell", "-NoProfile", "-EncodedCommand"])
+            self.assertEqual(base64.b64decode(shell[4]).decode("utf-16-le"),
+                             "& 'C:\\Program Files (x86)\\it''s\\claude.exe' '--resume'; exit $LASTEXITCODE")
+
+    def test_windows_detaches_until_the_window_is_gone(self):
+        attached, ignore = ["/dev/pts/7: deck [80x24]"], [True, True, False]
+
+        def ui(*args):
+            if args[0] == "detach-client" and not ignore.pop(0):
+                attached[:] = ["/dev/pts/9: deck [80x24]"]  # reopened: not ours to close
+            return mock.Mock(stdout="\n".join(attached))
+
+        with mock.patch.object(tmux, "WINDOWS", True), mock.patch.object(tmux, "ui", ui), \
+             mock.patch.object(tmux.time, "sleep"):
+            tmux.detach()
+        self.assertEqual(ignore, [])
+
+    def test_the_session_nearest_a_pane_is_its_own(self):
+        parent = {2: 1, 3: 2, 4: 3, 9: 8, 8: 9}  # 8 and 9 are a loop, from reused numbers
+        self.assertEqual(windows.descendant(1, [4, 3, 9], parent), 3)
+        self.assertIsNone(windows.descendant(7, [4, 9], parent))
+
+    @unittest.skipUnless(tmux.WINDOWS, "Windows only")
+    def test_windows_processes(self):
+        child = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+        now = time.time() * 1000
+        self.assertLess(abs(windows.created(child.pid) - now), 30000)
+        self.assertEqual(windows.descendant(os.getpid(), [child.pid], windows.parents()), child.pid)
+        procs = claude.Processes()
+        self.assertEqual(procs.tty({"pid": child.pid, "startedAt": now + 500}), "")
+        self.assertIsNone(procs.tty({"pid": child.pid, "startedAt": now - 3600000}))  # a reused number
+        child.communicate(b"\n")
+        self.assertIsNone(windows.created(child.pid))
+
+
+class WindowsScreen(unittest.TestCase):
+    def setUp(self):
+        self.screen = wincurses.Screen()
+
+    def key(self, char="\0", key=0, down=True):
+        record = wincurses.InputRecord(type=wincurses.KEY_EVENT)
+        record.event.key = wincurses.KeyEvent(down=down, key=key, char=char)
+        return self.screen.translate(record)
+
+    def click(self, buttons, y=3, flags=0):
+        record = wincurses.InputRecord(type=wincurses.MOUSE_EVENT)
+        record.event.mouse = wincurses.MouseEvent(x=1, y=y, buttons=buttons, flags=flags)
+        got = self.screen.translate(record)
+        return got and wincurses.getmouse()[2::2]
+
+    def test_keys(self):
+        self.assertEqual([self.key("a"), self.key("\r"), self.key("\x1b"), self.key("é")], ["a", "\n", "\x1b", "é"])
+        self.assertEqual(self.key(key=0x26), wincurses.KEY_UP)
+        self.assertIsNone(self.key("a", down=False))
+        self.assertIsNone(self.key(key=0x10))                    # Shift alone
+        self.assertEqual(self.key("○", key=0x12, down=False), "○")  # pasted
+
+    def test_mouse(self):
+        self.assertEqual(self.click(1), (3, wincurses.BUTTON1_PRESSED))
+        self.assertIsNone(self.click(1, flags=1))                # moving with the button held
+        self.assertIsNone(self.click(0))
+        self.assertEqual(self.click(1), (3, wincurses.BUTTON1_PRESSED))
+        self.assertEqual(self.click(0x00780000, flags=4)[1], wincurses.BUTTON4_PRESSED)
+        self.assertEqual(self.click(0xff880000, flags=4)[1], wincurses.BUTTON5_PRESSED)
+
+    def test_only_changed_rows_are_drawn(self):
+        wincurses.init_pair(5, 231, 25)
+        self.screen.addstr(0, 0, "one", wincurses.color_pair(5) | wincurses.A_BOLD)
+        self.screen.addstr(1, 0, "two")
+        first = self.screen.frame((3, 20))
+        self.assertIn("\x1b[1;1H\x1b[0;1;38;5;231;48;5;25mone", first)
+        self.assertIn("two", first)
+        self.assertEqual(self.screen.frame((3, 20)), "")
+        self.screen.erase()
+        self.screen.addstr(1, 0, "two")
+        self.assertEqual(self.screen.frame((3, 20)), "\x1b[1;1H\x1b[0m\x1b[K")
+        self.assertIn("two", self.screen.frame((3, 21)))         # a new size redraws everything
+
+
 class Doctor(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -50,15 +141,16 @@ class Doctor(unittest.TestCase):
         self.log = os.path.join(self.state_dir, "sidebar.log")
         self.bin = os.path.join(self.home, "bin")
         os.mkdir(self.bin)
+        self.exe = ".exe" if tmux.WINDOWS else ""
         for name in ("tmux", "claude"):
-            path = os.path.join(self.bin, name)
+            path = os.path.join(self.bin, name + self.exe)
             with open(path, "w") as f:
                 f.write("#!/bin/sh\nexit 99\n")
             os.chmod(path, 0o755)
         env = mock.patch.dict(os.environ, {
-            "HOME": self.home, "XDG_CONFIG_HOME": os.path.join(self.home, "config"),
+            "HOME": self.home, "USERPROFILE": self.home, "XDG_CONFIG_HOME": os.path.join(self.home, "config"),
             "XDG_STATE_HOME": os.path.join(self.home, "state"), "PATH": self.bin,
-            "DECKRAIL_CLAUDE": os.path.join(self.bin, "claude"),
+            "DECKRAIL_CLAUDE": os.path.join(self.bin, "claude" + self.exe),
         })
         env.start()
         self.addCleanup(env.stop)
@@ -89,8 +181,8 @@ class Doctor(unittest.TestCase):
         self.assertFalse(os.path.exists(self.state_dir))
 
     def test_all_problems_reported_without_changes(self):
-        os.unlink(os.path.join(self.bin, "tmux"))
-        os.unlink(os.path.join(self.bin, "claude"))
+        os.unlink(os.path.join(self.bin, "tmux" + self.exe))
+        os.unlink(os.path.join(self.bin, "claude" + self.exe))
         os.makedirs(self.config_dir)
         os.makedirs(self.state_dir)
         with open(self.config, "w") as f:
@@ -161,6 +253,7 @@ class Sessions(unittest.TestCase):
         self.assertEqual(list(found), [os.getpid()])
         self.assertEqual(found[os.getpid()]["name"], "New session")
 
+    @unittest.skipIf(tmux.WINDOWS, "Windows has no ps; see test_windows_processes")
     def test_reused_pid_is_not_a_session(self):
         for out, want in (("ttys001 /bin/claude\n", "ttys001"), ("?? claude\n", ""), ("? claude\n", ""),
                           ("ttys001 vim\n", None), ("", None)):
@@ -200,7 +293,7 @@ class Rows(unittest.TestCase):
         self.assertIn("Esc closes help", lines[0])
         self.assertIn("u mark unread", "\n".join(lines))
         self.assertIn("d same", "\n".join(lines))
-        self.assertIn("⌥1-9 switch session", lines)
+        self.assertIn("Alt+1-9 switch session" if tmux.WINDOWS else "⌥1-9 switch session", lines)
         self.assertIn("J/K move down/up", lines)
         self.assertIn("Esc or , or q  back", lines)
         self.assertNotIn("…", "".join(lines))
@@ -347,7 +440,7 @@ class Rows(unittest.TestCase):
                         self.deck.key("d")
                     self.assertEqual(tm.call_args_list[0], mock.call(
                         "new-window", "-t", "main:", "-c", want, "-P", "-F", "#{window_id}",
-                        claude.command(self.deck.settings)))
+                        *claude.command(self.deck.settings)))
                     self.assertEqual(self.deck.cursor, "@9")
                     ui.assert_called_once_with("select-pane", "-t", "deck:0.1")
 
@@ -472,9 +565,10 @@ class Preferences(unittest.TestCase):
     def test_permissions_only_pass_a_flag_when_chosen(self):
         s = self.load("{}")
         with mock.patch.dict(os.environ, DECKRAIL_CLAUDE="/my apps/claude"):
-            self.assertEqual(claude.command(s), "exec '/my apps/claude'")
+            self.assertEqual(claude.command(s), tmux.program("/my apps/claude"))
             s["permissions"] = "auto"
-            self.assertEqual(claude.command(s, "--resume"), "exec '/my apps/claude' --permission-mode auto --resume")
+            self.assertEqual(claude.command(s, "--resume"),
+                             tmux.program("/my apps/claude", "--permission-mode", "auto", "--resume"))
 
 
 class Focus(unittest.TestCase):

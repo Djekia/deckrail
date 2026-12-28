@@ -18,7 +18,7 @@ The sidebar also lists background sessions, and sessions running in other termin
 
 ## Install
 
-You need macOS or Linux, Python 3.9+, tmux 3.4+ and Claude Code.
+You need Python 3.9+, Claude Code, and tmux 3.4+ on macOS or Linux. For Windows, see [below](#windows-beta).
 
 ```sh
 uv tool install git+https://github.com/neuropathogens/deckrail
@@ -27,6 +27,31 @@ pipx install git+https://github.com/neuropathogens/deckrail
 ```
 
 Then run `deckrail` in your project folder. New sessions start in the folder you ran it from.
+
+### Windows (beta)
+
+You need Windows 11, Python 3.9+, Claude Code, Git, and [psmux](https://github.com/psmux/psmux) 3.4+, which is tmux for Windows. In PowerShell:
+
+```powershell
+winget install psmux
+py -m pip install --user pipx
+py -m pipx ensurepath
+```
+
+Open a new Windows Terminal window, then:
+
+```powershell
+pipx install git+https://github.com/neuropathogens/deckrail
+deckrail doctor
+deckrail
+```
+
+Use `Alt` wherever this page says `⌥`. Differences from macOS and Linux:
+
+- Sessions running in other terminal windows aren't listed.
+- A session that exits with an error closes instead of showing `×`.
+
+The Windows version is new. It is tested automatically with a stand-in for Claude Code, so please [report](https://github.com/neuropathogens/deckrail/issues) anything that goes wrong in real use.
 
 ## Keys
 

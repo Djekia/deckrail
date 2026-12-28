@@ -2,7 +2,6 @@
 import argparse
 import json
 import os
-import shlex
 import shutil
 import stat
 import subprocess
@@ -16,7 +15,7 @@ from deckrail.settings import Settings
 
 def pane(name):
     main = os.path.join(tmux.HERE, "__main__.py")
-    return "exec %s %s %s" % (shlex.quote(sys.executable), shlex.quote(main), name)
+    return tmux.program(sys.executable, main, name)
 
 
 def start():
@@ -39,15 +38,19 @@ def start():
     if tmux.ui("has-session", "-t", "deck").returncode:
         size = shutil.get_terminal_size((160, 45))
         for args in (["new-session", "-d", "-s", "deck", "-c", cwd, "-x", str(size.columns),
-                      "-y", str(size.lines), pane("_sidebar")],
+                      "-y", str(size.lines), *pane("_sidebar")],
                      ["set", "-t", "deck", "@cwd", cwd],
-                     ["split-window", "-h", "-t", "deck:0.0", "-c", cwd, pane("_main")],
+                     ["split-window", "-h", "-t", "deck:0.0", "-c", cwd, *pane("_main")],
                      ["resize-pane", "-t", "deck:0.0", "-x", str(Settings()["width"])]):
+            if tmux.WINDOWS and args[0] == "resize-pane":
+                continue  # the sidebar does it, see Deck.resize()
             r = tmux.ui(*args)
             if r.returncode:
                 tmux.ui("kill-server")
                 print("deckrail could not start: " + r.stderr.strip(), file=sys.stderr)
                 return 1
+            if args[0] == "new-session":
+                tmux.load_common("ui")
     else:
         tmux.ui("set", "-t", "deck", "@cwd", cwd)  # new sessions start where you ran deckrail
     return subprocess.call(tmux.command("ui") + ["attach", "-t", "deck"])
@@ -58,11 +61,12 @@ def main_pane():
     while True:
         if tmux.sessions("has-session", "-t", "main").returncode:
             r = tmux.sessions("new-session", "-d", "-s", "main", "-c", os.getcwd(),
-                              claude.command(Settings()))
+                              *claude.command(Settings()))
             if r.returncode:
                 print("Could not start a session: " + r.stderr.strip())
                 time.sleep(3)
                 continue
+            tmux.load_common("s")
             tmux.sessions("set", "-s", "copy-command", tmux.copy_command())
         subprocess.call(tmux.command("s") + ["attach", "-t", "main"], env=tmux.clean_env())
         time.sleep(1)
@@ -138,6 +142,8 @@ def sidebar_pane():
             f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + traceback.format_exc())
         print("The sidebar crashed and will restart. Details: " + log_path())
         time.sleep(2)
+    if tmux.WINDOWS:  # exec would end the pane's process, and the pane with it
+        return sidebar_pane()
     os.execv(sys.executable, [sys.executable] + sys.argv)
 
 

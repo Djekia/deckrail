@@ -1,7 +1,5 @@
 """The sidebar: a Slack-style list of Claude Code sessions."""
-import curses
 import os
-import shlex
 import subprocess
 import time
 import unicodedata
@@ -9,6 +7,11 @@ import unicodedata
 from deckrail import claude, terminals, tmux
 from deckrail.claude import NEEDS_YOU, WORKING
 from deckrail.settings import PERMISSIONS, WIDTHS, Settings
+
+if tmux.WINDOWS:
+    from deckrail import wincurses as curses
+else:
+    import curses
 
 SEP = "|#|"
 SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
@@ -32,6 +35,9 @@ HELP = [
         "Enter/Space change", "Esc or , or q  back",
     ]),
 ]
+if tmux.WINDOWS:
+    HINTS = [t.replace("⌥", "Alt+") for t in HINTS]
+    HELP = [(title, [t.replace("⌥", "Alt+") for t in lines]) for title, lines in HELP]
 SETTINGS = [("title", "Name"), ("theme", "Theme"), ("permissions", "New session permissions"),
             ("width", "Width"), ("hints", "Key hints"), ("branch", "Git branch")]
 
@@ -84,6 +90,7 @@ class Deck:
         self.active = None
         self.sections = []
         self.top = 0
+        self.layout = ""        # the window's width and number of panes
 
     # ---- data -------------------------------------------------------------
     def refresh(self):
@@ -96,7 +103,7 @@ class Deck:
             if len(p) != 9:
                 continue
             win, active, pid, dead, kind, job, star, section, label = p
-            s = found.pop(int(pid), None) if pid.isdigit() else None
+            s = found.pop(claude.in_pane(int(pid), found), None) if pid.isdigit() else None
             if job:
                 jobs.add(job)
                 s = next((x for x in found.values() if x.get("sessionId", "").startswith(job)), None)
@@ -146,9 +153,10 @@ class Deck:
             return cached[1]
         try:
             result = subprocess.run(["git", "-C", cwd, "branch", "--show-current"],
-                                    capture_output=True, text=True, check=True, timeout=0.25)
+                                    capture_output=True, encoding="utf-8", check=True,
+                                    timeout=1 if tmux.WINDOWS else 0.25)
             branch = result.stdout.strip()
-        except (OSError, subprocess.SubprocessError):
+        except (OSError, ValueError, subprocess.SubprocessError):
             branch = ""
         self.branch_cache[cwd] = (now, branch)
         return branch
@@ -179,13 +187,13 @@ class Deck:
         return path if os.path.isdir(path) else os.path.expanduser("~")
 
     def open_window(self, command, kind="claude", cwd=None, job=""):
-        r = tmux.sessions("new-window", "-t", "main:", "-c", cwd or self.cwd(), "-P", "-F", "#{window_id}", command)
+        r = tmux.sessions("new-window", "-t", "main:", "-c", cwd or self.cwd(), "-P", "-F", "#{window_id}", *command)
         win = r.stdout.strip()
         if r.returncode or not win:
             return self.say("Could not open it")
-        tmux.sessions("set", "-w", "-t", win, "@kind", kind)
+        tmux.sessions("set", tmux.SCOPE, "-t", win, "@kind", kind)
         if job:
-            tmux.sessions("set", "-w", "-t", win, "@job", job)
+            tmux.sessions("set", tmux.SCOPE, "-t", win, "@job", job)
         self.cursor = win
         self.to_main()
 
@@ -194,8 +202,8 @@ class Deck:
 
     def option(self, r, name, value):
         """Set or, with an empty value, clear a tmux option that stays with the session."""
-        tmux.sessions("set", "-w", "-t", r["win"], name, value) if value else \
-            tmux.sessions("set", "-wu", "-t", r["win"], name)
+        tmux.sessions("set", tmux.SCOPE, "-t", r["win"], name, value) if value else \
+            tmux.sessions("set", tmux.SCOPE + "u", "-t", r["win"], name)
 
     def star(self, r):
         self.option(r, "@star", "" if r["star"] else "1")
@@ -313,7 +321,11 @@ class Deck:
 
     def resize(self):
         width = str(self.settings["width"])
-        tmux.ui("set-hook", "-g", "window-resized", 'resize-pane -t "{left}" -x ' + width)
+        if tmux.WINDOWS:  # psmux 3.4.0 counts in hundredths of the window, and includes the border
+            width = str(round((self.settings["width"] + 1) * 100 / int(self.layout.split()[0])))
+            tmux.ui("set-hook", "-gu", "window-resized")
+            return tmux.ui("resize-pane", "-t", "deck:0.0", "-x", width)
+        tmux.ui("set-hook", "-g", "window-resized", 'resize-pane -t deck:0.0 -x ' + width)
         tmux.ui("resize-pane", "-t", "deck:0.0", "-x", width)
 
     def activate(self, r):
@@ -324,7 +336,7 @@ class Deck:
             tmux.sessions("select-window", "-t", r["win"])
             self.to_main()
         elif r["section"] == "Background":
-            self.open_window("exec %s attach %s" % (shlex.quote(claude.executable()), shlex.quote(r["job"])), job=r["job"])
+            self.open_window(tmux.program(claude.executable(), "attach", r["job"]), job=r["job"])
         elif not terminals.focus("/dev/" + r["tty"]):
             self.say("Can't focus that window")
 
@@ -426,13 +438,14 @@ class Deck:
         elif c == "r":
             self.open_window(claude.command(self.settings, "--resume"), kind="resume")
         elif c == "s":
-            self.open_window("exec %s -l" % shlex.quote(os.environ.get("SHELL") or "/bin/sh"), kind="shell")
+            shell = [] if tmux.WINDOWS else tmux.program(os.environ.get("SHELL") or "/bin/sh", "-l")
+            self.open_window(shell, kind="shell")  # psmux opens PowerShell by itself
         elif c == "e" and r:
             if not r["win"]:
                 return self.say("Rename it in its window")
             name = self.ask("New name", r["name"])
             if name is not None:
-                tmux.sessions("set", "-w", "-t", r["win"], "@label", name)
+                tmux.sessions("set", tmux.SCOPE, "-t", r["win"], "@label", name)
         elif c == "x" and r:
             if not r["win"]:
                 return self.say("Close it in its window")
@@ -440,7 +453,7 @@ class Deck:
             if (self.ask(busy + "Close? y/n") or "").lower().startswith("y"):
                 tmux.sessions("kill-window", "-t", r["win"])
         elif c == "q":
-            tmux.ui("detach-client", "-s", "deck")
+            tmux.detach()
         elif c in ("\x1b", "\t", curses.KEY_RIGHT):
             self.to_main()
         elif c == curses.KEY_MOUSE:
@@ -586,7 +599,8 @@ class Deck:
         curses.curs_set(0)
         curses.use_default_colors()
         self.paint()
-        self.resize()
+        if not tmux.WINDOWS:  # there it happens once the layout is known
+            self.resize()
         if self.settings.warning:
             self.say(self.settings.warning, 10)
         curses.mousemask(curses.ALL_MOUSE_EVENTS)
@@ -597,7 +611,12 @@ class Deck:
         while True:
             if time.time() - polled > 1:
                 self.refresh()
-                self.focused = tmux.ui("display", "-p", "-t", "deck:0.0", "#{pane_active}").stdout.strip() == "1"
+                active, _, layout = tmux.ui("display", "-p", "-t", "deck:0.0",
+                                            "#{pane_active} #{window_width} #{window_panes}").stdout.strip().partition(" ")
+                self.focused = active == "1"
+                if tmux.WINDOWS and layout and layout != self.layout:  # also when the main pane appears
+                    self.layout = layout
+                    self.resize()
                 if not self.focused:
                     self.cursor = self.active or self.cursor
                 polled = time.time()
