@@ -1,6 +1,9 @@
 """The sidebar: a Slack-style list of Claude Code sessions."""
+import html
 import os
 import subprocess
+import sys
+import threading
 import time
 import unicodedata
 
@@ -40,6 +43,21 @@ if tmux.WINDOWS:
     HELP = [(title, [t.replace("⌥", "Alt+") for t in lines]) for title, lines in HELP]
 SETTINGS = [("title", "Name"), ("theme", "Theme"), ("permissions", "New session permissions"),
             ("width", "Width"), ("hints", "Key hints"), ("branch", "Git branch")]
+if sys.platform in ("darwin", "linux"):
+    SETTINGS.append(("notifications", "Desktop notifications"))
+
+
+def notify(name, waiting):
+    """Keep names out of the script and slow or missing helpers out of the refresh loop."""
+    text = ("Waiting for you: " if waiting else "Finished: ") + name.replace("\0", "")
+    if sys.platform == "darwin":
+        script = 'on run argv\ndisplay notification (item 1 of argv) with title "deckrail"\nend run'
+        command = ("osascript", "-e", script, text)
+    elif sys.platform == "linux":
+        command = ("notify-send", "--", "deckrail", html.escape(text, quote=False))
+    else:
+        return
+    threading.Thread(target=tmux.run, args=command, daemon=True).start()
 
 
 def width(s):
@@ -180,6 +198,11 @@ class Deck:
         }
         for r in rows:
             before = self.last.get(r["key"])
+            if self.settings["notifications"] and not r["active"] and before is not None:
+                if r["status"] in NEEDS_YOU and before not in NEEDS_YOU:
+                    notify(r["name"], True)
+                elif before in WORKING and r["status"] in ("idle", "exited"):
+                    notify(r["name"], False)
             if before in WORKING and r["status"] not in WORKING and not r["active"]:
                 self.unread.add(r["key"])
             if (r["active"] or r["status"] in WORKING) and r["key"] not in self.manual_unread:
@@ -314,7 +337,7 @@ class Deck:
             title = self.ask("Name", self.settings["title"])
             if title is not None:
                 self.settings["title"] = title or "deckrail"
-        elif name in ("hints", "branch"):
+        elif name in ("hints", "branch", "notifications"):
             self.settings[name] = not self.settings[name]
         else:
             options = {"theme": list(self.settings.themes()), "permissions": list(PERMISSIONS), "width": WIDTHS}[name]
@@ -330,6 +353,8 @@ class Deck:
         v = self.settings[name]
         if name == "permissions":
             return PERMISSIONS[v][1]
+        if name == "notifications":
+            return "On" if v else "Off"
         if name in ("hints", "branch"):
             return "Shown" if v else "Hidden"
         return str(v).capitalize() if name == "theme" else str(v)
@@ -350,6 +375,10 @@ class Deck:
         h, w = self.scr.getmaxyx()
         self.put(0, 0, fit(" Settings", w - 1), self.c(7) | curses.A_BOLD)
         y = 2
+        note = PERMISSIONS[self.settings["permissions"]][2]
+        # Reserve the bottom two rows for shortcuts. Only space out settings if they all fit.
+        needed = 2 * len(SETTINGS) + bool(note)
+        gap = 1 if needed + len(SETTINGS) - 1 <= h - y - 2 else 0
         for n, (name, label) in enumerate(SETTINGS):
             on = n == self.editing
             self.put(y, 0, fit(" " + label, w - 1), self.c(1))
@@ -357,11 +386,11 @@ class Deck:
                      self.c(5) | curses.A_BOLD if on else self.c(6))
             self.hit[y] = self.hit[y + 1] = {"setting": n}
             y += 2
-            if name == "permissions" and PERMISSIONS[self.settings[name]][2]:
+            if name == "permissions" and note:
                 risky = self.settings[name] == "never-ask"
-                self.put(y, 0, fit("   " + PERMISSIONS[self.settings[name]][2], w - 1), self.c(2 if risky else 1))
+                self.put(y, 0, fit("   " + note, w - 1), self.c(2 if risky else 1))
                 y += 1
-            y += 1
+            y += gap
         self.put(h - 2, 0, fit(" ↑↓ choose  ←→ change", w - 1), self.c(1))
         self.put(h - 1, 0, fit(" esc done", w - 1), self.c(1))
 

@@ -345,6 +345,21 @@ class Rows(unittest.TestCase):
             self.deck.draw()
         return [call.args[2].strip() for call in self.deck.scr.addstr.call_args_list]
 
+    def test_settings_values_fit_above_the_shortcuts_with_a_permission_note(self):
+        self.deck.settings["permissions"] = "auto"
+        self.deck.editing = len(sidebar.SETTINGS) - 1
+        self.deck.scr = mock.Mock()
+        self.deck.scr.getmaxyx.return_value = (24, 50)
+        with mock.patch.object(self.deck, "c", return_value=0):
+            self.deck.draw()
+        # Only the last write to each row is visible.
+        lines = {call.args[0]: call.args[2].strip() for call in self.deck.scr.addstr.call_args_list}
+        for name, label in sidebar.SETTINGS:
+            row = next(y for y, text in lines.items() if text == label)
+            self.assertIn(self.deck.value(name), lines[row + 1])
+        self.assertIn("choose", lines[22])
+        self.assertIn("esc done", lines[23])
+
     def test_help_fits_small_sidebar_without_hints(self):
         self.deck.settings["hints"] = False
         self.deck.key("?")
@@ -419,6 +434,50 @@ class Rows(unittest.TestCase):
         for status, unread in (("idle", set()), ("busy", set()), ("idle", {"@2"}), ("busy", set())):
             self.refresh(windows, [{"pid": 1, "status": status}, {"pid": 2, "status": status}])
             self.assertEqual(self.deck.unread, unread)
+
+    def test_notifications_are_opt_in_and_only_for_unseen_changes(self):
+        windows = [window("@1", 1, active="1", label="Visible"), window("@2", 2, label="Build")]
+
+        def update(status):
+            self.refresh(windows, [{"pid": 1, "status": status}, {"pid": 2, "status": status}])
+
+        with mock.patch.object(sidebar, "notify") as notify:
+            self.assertFalse(self.deck.settings["notifications"])
+            update("busy")
+            update("idle")
+            notify.assert_not_called()
+            self.deck.change("notifications", 1)
+            self.assertTrue(Settings(self.path)["notifications"])
+            self.assertEqual(self.deck.value("notifications"), "On")
+            update("idle")
+            update("waiting")
+            update("waiting")
+            update("blocked")
+            update("busy")
+            update("idle")
+            update("idle")
+            self.assertEqual(notify.call_args_list, [mock.call("Build", True), mock.call("Build", False)])
+            self.deck.change("notifications", 1)
+            update("busy")
+            update("waiting")
+            self.assertEqual(notify.call_count, 2)
+
+    def test_exiting_while_busy_notifies_once(self):
+        self.deck.settings["notifications"] = True
+        with mock.patch.object(sidebar, "notify") as notify:
+            self.refresh([window("@1", 1, label="Build")], [{"pid": 1, "status": "busy"}])
+            for _ in range(2):
+                self.refresh([window("@1", 1, label="Build", dead="1")], [])
+            notify.assert_called_once_with("Build", False)
+
+    def test_first_refresh_and_switching_away_do_not_notify(self):
+        self.deck.settings["notifications"] = True
+        with mock.patch.object(sidebar, "notify") as notify:
+            self.refresh([window("@1", 1)], [{"pid": 1, "status": "waiting"}])
+            self.refresh([window("@1", 1, active="1")], [{"pid": 1, "status": "busy"}])
+            self.refresh([window("@1", 1, active="1")], [{"pid": 1, "status": "waiting"}])
+            self.refresh([window("@1", 1)], [{"pid": 1, "status": "waiting"}])
+            notify.assert_not_called()
 
     def session_lines(self, width=30):
         self.deck.scr = mock.Mock()
@@ -661,6 +720,31 @@ class Rows(unittest.TestCase):
             git.assert_not_called()
         self.deck.change("branch", 1)
         self.assertTrue(self.deck.settings["branch"])
+
+
+class Notifications(unittest.TestCase):
+    def test_session_name_is_data_on_both_platforms(self):
+        name = '- "two words" & <debug> $HOME'
+        for platform in ("darwin", "linux"):
+            with self.subTest(platform=platform), mock.patch.object(sys, "platform", platform), \
+                    mock.patch("threading.Thread") as worker:
+                sidebar.notify(name, True)
+                worker.return_value.start.assert_called_once_with()
+                args = worker.call_args.kwargs["args"]
+                if platform == "darwin":
+                    self.assertEqual(args[:2], ("osascript", "-e"))
+                    self.assertNotIn(name, args[2])
+                    self.assertIn(name, args[-1])
+                else:
+                    self.assertEqual(args[:3], ("notify-send", "--", "deckrail"))
+                    self.assertIn('&amp; &lt;debug&gt; $HOME', args[-1])
+                    with mock.patch.object(subprocess, "run", side_effect=FileNotFoundError):
+                        worker.call_args.kwargs["target"](*args)
+
+    def test_no_helper_on_unsupported_platforms(self):
+        with mock.patch.object(sys, "platform", "win32"), mock.patch("threading.Thread") as worker:
+            sidebar.notify("Build", False)
+            worker.assert_not_called()
 
 
 class Preferences(unittest.TestCase):
